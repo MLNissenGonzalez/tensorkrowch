@@ -2091,23 +2091,17 @@ class TestMPS:  # MARK: TestMPS
     def test_sample_weights_are_divided_by_their_row_maximum(self):
         # Finite weights only: rows without usable weight are handled by ``sample``
         probs = torch.tensor([[0., 0., 0.], [1., 0., 3.]])
-        clean = tk.models.MPS._probabilities_from_amplitudes(probs)
+        clean = tk.models.MPS._divided_by_row_max(probs)
         assert torch.allclose(clean, torch.tensor([[0., 0., 0.], [1 / 3, 0., 1.]]))
 
 
     def test_sample_huge_finite_weights_keep_their_ratios(self):
         # Each weight is finite, but a row sum would overflow float32.
         probs = torch.tensor([[3e38, 3e38, 0.], [1e-40, 3e-40, 0.]])
-        clean = tk.models.MPS._probabilities_from_amplitudes(probs)
+        clean = tk.models.MPS._divided_by_row_max(probs)
         assert torch.isfinite(clean).all()
         assert torch.allclose(clean / clean.sum(dim=1, keepdim=True),
                                   torch.tensor([[0.5, 0.5, 0.], [0.25, 0.75, 0.]]))
-
-
-    def test_sample_complex_weights_use_the_real_part(self):
-        probs = torch.tensor([[1 + 0j, 3 + 0j], [0j, 0j]])
-        clean = tk.models.MPS._probabilities_from_amplitudes(probs)
-        assert torch.allclose(clean, torch.tensor([[1 / 3, 1.], [0., 0.]]))
 
 
     def test_sample_rows_of_some_samples_without_weight_are_drawn_uniformly(self):
@@ -2129,10 +2123,75 @@ class TestMPS:  # MARK: TestMPS
         assert samples.shape == (4, 3)
 
 
-    def test_sample_negative_weights_still_raise(self):
+    @staticmethod
+    def _shrinking_chain(n_given, s, r=8, n_classes=10, seed=0):
+        """Tensors of an MPS whose last site is a class of ``n_classes``
+        values and whose given value e0 at each of the ``n_given`` middle
+        sites shrinks the true part of the class-summed environment by ``s``
+        while leaving the rest: the rounding error grows against the true part
+        at every site."""
+        g = torch.Generator().manual_seed(seed)
+        last = torch.randn(r, n_classes, generator=g, dtype=torch.float64)
+        last[r // 2:] = 0
+        mids, basis = [], torch.eye(r, dtype=torch.float64)
+        for _ in range(n_given):
+            q, _ = torch.linalg.qr(
+                torch.randn(r, r, generator=g, dtype=torch.float64))
+            shrink = torch.ones(r, dtype=torch.float64)
+            shrink[:r // 2] = s
+            site = torch.randn(r, 2, r, generator=g, dtype=torch.float64)
+            site[:, 0, :] = q @ torch.diag(shrink) @ basis.T
+            mids.append(site)
+            basis = q
+        first = torch.randn(2, r, generator=g, dtype=torch.float64)
+        return [first] + mids[::-1] + [last]
+
+    def _first_weights(self, monkeypatch, tensors, dtype):
+        mps = tk.models.MPS(tensors=[t.to(dtype) for t in tensors],
+                            out_features=[len(tensors) - 1])
+        given = torch.zeros(1, len(tensors) - 1, 2, dtype=dtype)
+        given[..., 0] = 1
+        captured = self._capture_multinomial_probs(monkeypatch)
+        mps.sample(in_condition=given, renormalize=True)
+        return captured[0].double()
+
+    def test_sample_float32_weights_stay_positive_on_a_shrinking_chain(
+            self, monkeypatch):
+        # Every environment is a square root, so weights are sums of squared
+        # moduli. With 14 given sites shrinking by 0.5, two layers (ket and
+        # bra) raised "negative beyond numerical tolerance" in float32; the
+        # square root stays within 2e-4 of float64.
+        tensors = self._shrinking_chain(n_given=14, s=0.5)
+        exact = self._first_weights(monkeypatch, tensors, torch.float64)
+        single = self._first_weights(monkeypatch, tensors, torch.float32)
+        assert (single >= 0).all()
+        assert torch.allclose(single, exact, atol=1e-3)
+
+    def test_sample_mixing_leg_is_cut_to_the_bond(self, monkeypatch):
+        # Summed sites widen an environment by their dimension; past the
+        # bond's dimension a QR cuts it back.
+        mps = tk.models.MPS(n_sites=8, phys_dim=3, bond_dim=4, boundary='obc',
+                            out_features=[1, 3, 5, 6])
+        widths = []
+        step = tk.models.MPS._sample_right_step
+
+        def recording(self, *args, **kwargs):
+            env = step(self, *args, **kwargs)
+            widths.append((env.shape[-2], env.shape[-1]))
+            return env
+        monkeypatch.setattr(tk.models.MPS, '_sample_right_step', recording)
+        mps.sample(n_samples=3)
+        assert max(width for _, width in widths) > 3
+        assert all(width <= bond for bond, width in widths)
+
+    def test_sample_rejects_metrics_that_are_not_psd(self):
+        mps = tk.models.MPS(n_sites=3, phys_dim=2, bond_dim=2, boundary='obc')
+        with pytest.raises(ValueError, match='Hermitian'):
+            mps.sample(n_samples=2,
+                       embedding_matrices=torch.tensor([[1., 1.], [0., 1.]]))
         with pytest.raises(ValueError, match='negative'):
-            tk.models.MPS._probabilities_from_amplitudes(
-                torch.tensor([[1., -0.5]]))
+            mps.sample(n_samples=2, embedding_matrices=-torch.eye(2))
+        assert mps.sample(n_samples=2).shape == (2, 3)
 
     def test_sample_with_no_usable_weight_warns_once_with_the_count(self):
         mps = tk.models.MPS(n_sites=3, phys_dim=2, bond_dim=2, boundary='obc')
