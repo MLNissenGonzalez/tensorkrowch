@@ -5374,6 +5374,248 @@ class TestContractKeepRescale:  # MARK: TestContractKeepRescale
             tk.contract_between(node1, node3, rescale=1)
 
 
+class TestContractSumOut:  # MARK: TestContractSumOut
+    
+    # Five nodes share the axis "c": pairs of positions in the list of nodes,
+    # where each result is appended. The last pair is the only one left with "c"
+    ORDERS = {'chain': [(0, 1), (5, 2), (6, 3), (7, 4)],
+              'chain_reversed': [(4, 3), (2, 5), (1, 6), (7, 0)],
+              'tree': [(0, 1), (2, 3), (6, 4), (5, 7)]}
+    EQUATION = ','.join(f'z{i}c' for i in 'abdef') + '->zabdef'
+    
+    @staticmethod
+    def _contract(nodes, order, rescale):
+        """The last step sums "c", the others keep it."""
+        nodes, log_scales = list(nodes), []
+        for i, j in order:
+            option = 'sum_out' if (i, j) == order[-1] else 'keep'
+            result = nodes[i].contract_between(nodes[j], rescale=rescale,
+                                               **{option: 'c'})
+            if rescale:
+                result, log_scale = result
+                log_scales.append(log_scale)
+            nodes.append(result)
+        return nodes[-1], log_scales
+    
+    @classmethod
+    def _value(cls, names, tensor, log_scales):
+        """Tensor with axes (batch, x0, ..., x4) and its scale."""
+        tensor = tensor.permute([names.index(name) for name in
+                                 ['batch'] + [f'x{i}' for i in range(5)]])
+        if log_scales:
+            scale = sum(log_scales).exp()
+            tensor = tensor * scale.reshape(-1, 1, 1, 1, 1, 1)
+        return tensor
+    
+    @pytest.mark.parametrize('order', ORDERS)
+    @pytest.mark.parametrize('rescale', [False, True])
+    @pytest.mark.parametrize('dtype', [torch.float64, torch.complex128])
+    def test_hyperedge(self, order, rescale, dtype):
+        torch.manual_seed(0)
+        net = tk.TensorNetwork()
+        nodes = [tk.randn(shape=(7, i + 2, 4), axes_names=('batch', f'x{i}', 'c'),
+                          name=f'node{i}', network=net, param_node=True,
+                          dtype=dtype)
+                 for i in range(5)]
+        tensors = [node.tensor for node in nodes]
+        expected = torch.einsum(self.EQUATION, *tensors)
+        weight = torch.randn_like(expected)
+        expected_grads = torch.autograd.grad(
+            (expected * weight).sum().abs(), tensors)
+        
+        for _ in range(2):  # first call, then from the successors
+            result, log_scales = self._contract(nodes, self.ORDERS[order],
+                                                rescale)
+            assert sorted(result.axes_names) == \
+                ['batch'] + [f'x{i}' for i in range(5)]
+            value = self._value(result.axes_names, result.tensor,
+                                [log.tensor for log in log_scales])
+            assert torch.allclose(value, expected, rtol=1e-10, atol=1e-10)
+            if not rescale:  # log-scales are detached
+                grads = torch.autograd.grad(
+                    (value * weight).sum().abs(), tensors)
+                for grad, expected_grad in zip(grads, expected_grads):
+                    assert torch.allclose(grad, expected_grad,
+                                          rtol=1e-10, atol=1e-10)
+    
+    @pytest.mark.parametrize('order', ORDERS)
+    @pytest.mark.parametrize('dtype', [torch.float64, torch.complex128])
+    def test_hyperedge_rescaled_grads(self, order, dtype):
+        """The gradient of log|value|, which log|result| + log_scale has."""
+        torch.manual_seed(0)
+        net = tk.TensorNetwork()
+        nodes = [tk.randn(shape=(7, 4), axes_names=('batch', 'c'),
+                          name=f'node{i}', network=net, param_node=True,
+                          dtype=dtype)
+                 for i in range(5)]
+        tensors = [node.tensor for node in nodes]
+        expected = torch.einsum('zc,zc,zc,zc,zc->z', *tensors).abs().log()
+        expected_grads = torch.autograd.grad(expected.sum(), tensors)
+        for _ in range(2):
+            result, log_scales = self._contract(nodes, self.ORDERS[order],
+                                                rescale=True)
+            assert result.axes_names == ['batch']
+            value = result.tensor.abs().log() + \
+                sum(log.tensor for log in log_scales)
+            assert torch.allclose(value, expected, rtol=1e-10, atol=1e-10)
+            grads = torch.autograd.grad(value.sum(), tensors)
+            for grad, expected_grad in zip(grads, expected_grads):
+                assert torch.allclose(grad, expected_grad,
+                                      rtol=1e-10, atol=1e-10)
+    
+    @pytest.mark.parametrize('order', ORDERS)
+    @pytest.mark.parametrize('rescale', [False, True])
+    @pytest.mark.parametrize('free', [False, True])
+    def test_recorded_on_size_1(self, order, rescale, free):
+        torch.manual_seed(0)
+        contract = self._contract
+        
+        class CPNet(tk.TensorNetwork):
+            
+            def contract(self):
+                inputs = [self.input_node((1, 1, 1), ('batch', f'x{i}', 'c'),
+                                          dtype=torch.float64)
+                          for i in range(5)]
+                result, log_scales = contract(inputs, order_, rescale)
+                self.names = result.axes_names
+                return (result, *log_scales)
+        
+        order_ = self.ORDERS[order]
+        net = CPNet()
+        net.free_intermediates = free
+        n_resultant = None
+        # Batch size, size of "c"; the record is on inputs of size 1
+        for batch, size in [(1, 1), (6, 4), (3, 7), (1, 5), (8, 1)]:
+            data = [torch.randn(batch, 2 + (i + size) % 3, size,
+                                dtype=torch.float64, requires_grad=True)
+                    for i in range(5)]
+            tensor, *log_scales = net(data)
+            value = self._value(net.names, tensor, log_scales)
+            expected = torch.einsum(self.EQUATION, *data)
+            assert value.shape == expected.shape
+            assert torch.allclose(value, expected, rtol=1e-10, atol=1e-10)
+            
+            # Recorded once: later calls create no nodes
+            if n_resultant is None:
+                n_resultant = len(net.resultant_nodes)
+            assert len(net.resultant_nodes) == n_resultant
+            assert len(net._programs) == 1
+    
+    @pytest.mark.parametrize('rescale', [False, True])
+    def test_with_connected_edges_and_keep(self, rescale):
+        torch.manual_seed(0)
+        net = tk.TensorNetwork()
+        # Sizes differ, and axes come in another order in each node
+        node1 = tk.randn(shape=(2, 3, 4, 5, 6, 7),
+                         axes_names=('c', 'a', 'x', 'right', 'batch', 'd'),
+                         network=net, dtype=torch.float64)
+        node2 = tk.randn(shape=(7, 4, 6, 5, 2, 8),
+                         axes_names=('d', 'x', 'batch', 'left', 'c', 'b'),
+                         network=net, dtype=torch.float64)
+        node1['right'] ^ node2['left']
+        
+        for sum_out, names, equation in [
+                ('c', ['x', 'batch', 'a', 'd_0', 'd_1', 'b'],
+                 'caxrzd,exzrcb->xzadeb'),
+                (['d', 'c'], ['x', 'batch', 'a', 'b'], 'caxrzd,dxzrcb->xzab')]:
+            expected = torch.einsum(equation, node1.tensor, node2.tensor)
+            for _ in range(2):
+                result = tk.contract_between(node1, node2, keep='x',
+                                             sum_out=sum_out, rescale=rescale)
+                if rescale:
+                    result, log_scale = result
+                    shape = [1, 6] + [1] * (len(names) - 2)
+                    value = result.tensor * log_scale.tensor.exp().view(shape)
+                else:
+                    value = result.tensor
+                assert result.axes_names == names
+                assert torch.allclose(value, expected)
+    
+    @pytest.mark.parametrize('rescale', [False, True])
+    def test_only_summed_axis_shared(self, rescale):
+        net = tk.TensorNetwork()
+        node1 = tk.randn(shape=(2, 3), axes_names=('i', 'c'), network=net)
+        node2 = tk.randn(shape=(3, 4), axes_names=('c', 'j'), network=net)
+        result = node1.contract_between(node2, sum_out='c', rescale=rescale)
+        value = result
+        if rescale:
+            result, log_scale = result
+            assert log_scale.shape == ()
+            value = result * log_scale.tensor.exp()
+        assert result.axes_names == ['i', 'j']
+        assert result['i'] is node1['i'] and result['j'] is node2['j']
+        assert torch.allclose(value.tensor, node1.tensor @ node2.tensor)
+    
+    def test_contract_edges(self):
+        # Only the selected edges are contracted, besides `sum_out`
+        net = tk.TensorNetwork()
+        node1 = tk.randn(shape=(2, 3, 4), axes_names=('c', 'a', 'b'),
+                         network=net)
+        node2 = tk.randn(shape=(2, 3, 4), axes_names=('c', 'a', 'b'),
+                         network=net)
+        edge = node1['a'] ^ node2['a']
+        node1['b'] ^ node2['b']
+        result = tk.contract_edges([edge], node1, node2, sum_out='c')
+        assert result.axes_names == ['b_0', 'b_1']
+        assert torch.allclose(result.tensor,
+                              torch.einsum('cab,cad->bd',
+                                           node1.tensor, node2.tensor))
+    
+    def test_keys(self):
+        net = tk.TensorNetwork()
+        node1 = tk.randn(shape=(2, 3), axes_names=('i', 'c'), network=net)
+        node2 = tk.randn(shape=(4, 3), axes_names=('j', 'c'), network=net)
+        summed = node1.contract_between(node2, sum_out='c')
+        kept = node1.contract_between(node2, keep='c', sum_out=[])
+        rescaled = node1.contract_between(node2, rescale=True)
+        assert node1.contract_between(node2, sum_out=['c']) is summed
+        assert node1.contract_between(node2, keep='c') is kept
+        
+        successors = node1.successors['contract_edges']
+        assert {key: successor.child for key, successor in
+                successors.items()} == {
+            (None, node1, node2, (), False, ('c',)): summed,
+            (None, node1, node2, ('c',), False): kept,
+            (None, node1, node2, (), True): rescaled}
+        
+        # Nothing to sum: as without the option
+        with pytest.raises(ValueError, match='No batch edges, kept edges'):
+            node1.contract_between(node2, sum_out=[])
+    
+    def test_errors(self):
+        net = tk.TensorNetwork()
+        node1 = tk.randn(shape=(5, 3, 4, 2), axes_names=('batch', 'x', 'y', 'c'),
+                         network=net)
+        node2 = tk.randn(shape=(5, 2, 4, 2), axes_names=('batch', 'x', 'y', 'c'),
+                         network=net)
+        node1['y'] ^ node2['y']
+        
+        with pytest.raises(ValueError, match='"x" should have the same size'):
+            tk.contract_between(node1, node2, sum_out='x')
+        with pytest.raises(ValueError, match='"w" should be a dangling axis'):
+            tk.contract_between(node1, node2, sum_out='w')
+        with pytest.raises(ValueError, match='"y" should be a dangling axis'):
+            tk.contract_between(node1, node2, sum_out='y')
+        with pytest.raises(ValueError, match='"c" cannot be in both `keep` '
+                                             'and `sum_out`'):
+            tk.contract_between(node1, node2, keep='c', sum_out=['c'])
+        with pytest.raises(ValueError, match='Batch axis "batch" cannot be in '
+                                             '`sum_out`'):
+            tk.contract_between(node1, node2, sum_out=['c', 'batch'])
+        assert net.resultant_nodes == dict()
+        
+        node3 = tk.randn(shape=(5, 2, 2), axes_names=('c', 'i', 'j'),
+                         network=net)
+        edge = node3['i'] ^ node3['j']
+        with pytest.raises(ValueError, match='`sum_out` cannot be used to '
+                                             'contract a node with itself'):
+            tk.contract_edges([edge], node3, node3, sum_out='c')
+        
+        for sum_out in (3, [3]):
+            with pytest.raises(TypeError, match='`sum_out`'):
+                tk.contract_between(node1, node2, sum_out=sum_out)
+
+
 class TestMergeSplitEdge:  # MARK: TestMergeSplitEdge
 
     def test_merge_dangling_edges_and_split_from_node(self):

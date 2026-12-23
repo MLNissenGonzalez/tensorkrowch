@@ -3634,7 +3634,9 @@ def _contract_edges_plan(edges: Optional[Tuple[Edge, ...]],
                          node1: AbstractNode,
                          node2: AbstractNode,
                          keep: Tuple[Text, ...] = (),
-                         rescale: bool = False) -> Tuple[Callable, Sequence]:
+                         rescale: bool = False,
+                         sum_out: Tuple[Text, ...] = ()
+                         ) -> Tuple[Callable, Sequence]:
     shared_edges = get_shared_edges(node1, node2)
     if edges is None:
         edges = shared_edges
@@ -3650,20 +3652,33 @@ def _contract_edges_plan(edges: Optional[Tuple[Edge, ...]],
         raise TypeError('Can only contract (Param)StackNode with other '
                         '(Param)StackNode')
     
-    # Kept legs: carried by both nodes and kept once in the result,
-    # element-wise along them. Batch edges with the same name are always kept
+    # Dangling legs that both nodes carry are paired by name: kept legs are
+    # kept once in the result, element-wise along them, and summed legs are
+    # contracted as connected edges are
     for name in keep:
-        if node1 is node2:
-            raise ValueError('`keep` cannot be used to contract a node with '
-                             'itself')
-        for node in (node1, node2):
-            if (name not in node.axes_names) or not node[name].is_dangling():
-                raise ValueError(f'Kept axis "{name}" should be a dangling '
-                                 f'axis of both nodes, but it is not in '
-                                 f'{node!s}')
-        if node1[name].size() != node2[name].size():
-            raise ValueError(f'Kept axis "{name}" should have the same size '
-                             'in both nodes')
+        if name in sum_out:
+            raise ValueError(f'Axis "{name}" cannot be in both `keep` and '
+                             '`sum_out`')
+    for option, adjective, names in (('keep', 'Kept', keep),
+                                     ('sum_out', 'Summed', sum_out)):
+        for name in names:
+            if node1 is node2:
+                raise ValueError(f'`{option}` cannot be used to contract a '
+                                 'node with itself')
+            for node in (node1, node2):
+                if (name not in node.axes_names) or \
+                        not node[name].is_dangling():
+                    raise ValueError(f'{adjective} axis "{name}" should be a '
+                                     'dangling axis of both nodes, but it is '
+                                     f'not in {node!s}')
+            if (option == 'sum_out') and node1.get_axis(name)._batch:
+                raise ValueError(f'Batch axis "{name}" cannot be in '
+                                 '`sum_out`: batch axes are always kept')
+            if node1[name].size() != node2[name].size():
+                raise ValueError(f'{adjective} axis "{name}" should have the '
+                                 'same size in both nodes')
+    
+    # Batch edges with the same name are always kept
     kept_names = []
     if node1 is not node2:
         kept_names = [axis._name for axis in node1._axes
@@ -3671,7 +3686,7 @@ def _contract_edges_plan(edges: Optional[Tuple[Edge, ...]],
                           and node2.get_axis(axis._name)._batch)
                       or (axis._name in keep)]
     
-    if not shared_edges and not kept_names and not rescale:
+    if not (shared_edges or kept_names or sum_out or rescale):
         raise ValueError(f'No batch edges, kept edges or shared edges between '
                          f'nodes {node1!s} and {node2!s} found (an outer '
                          f'product is computed with `rescale=True`, or tprod)')
@@ -3711,12 +3726,14 @@ def _contract_edges_plan(edges: Optional[Tuple[Edge, ...]],
         nodes = [node1, node2]
         kept_edges = dict()
         non_contract_edges = [dict(), dict()]
-        contract_edges = dict()
+        contract_edges = dict()  # connected edges, and names in `sum_out`
         for i in [0, 1]:
             for j, axis in enumerate(nodes[i]._axes):
                 edge = nodes[i]._edges[j]
                 if edge in edges:
                     contract_edges.setdefault(edge, []).append(j)
+                elif axis._name in sum_out:
+                    contract_edges.setdefault(axis._name, []).append(j)
                 elif axis._name in kept_names:
                     kept_edges.setdefault(axis._name, []).append(j)
                 else:
@@ -3772,34 +3789,44 @@ contract_edges_op = _build_operation(
     operands=lambda edges, node1, node2, *options: (node1, node2))
 
 
+def _names_arg(option: Text,
+               names: Optional[Union[Text, Sequence[Text]]]) -> Tuple[Text, ...]:
+    """Returns the axes names passed as argument ``option`` as a tuple."""
+    if names is None:
+        return ()
+    if isinstance(names, str):
+        return (names,)
+    if not isinstance(names, (list, tuple)) or \
+            any([not isinstance(name, str) for name in names]):
+        raise TypeError(f'`{option}` should be str or sequence of str type')
+    return tuple(names)
+
+
 def _contract_edges_call(edges: Optional[Sequence[Edge]],
                          node1: AbstractNode,
                          node2: AbstractNode,
                          keep: Optional[Union[Text, Sequence[Text]]] = None,
-                         rescale: bool = False) -> Union[Node, Tuple[Node, Node]]:
+                         rescale: bool = False,
+                         sum_out: Optional[Union[Text, Sequence[Text]]] = None
+                         ) -> Union[Node, Tuple[Node, Node]]:
     """
-    Calls ``contract_edges_op`` with hashable arguments. ``keep`` and
-    ``rescale`` are only passed if they are given, so that the key of the
-    successor is ``(edges, node1, node2)`` otherwise.
+    Calls ``contract_edges_op`` with hashable arguments. The options are only
+    passed if they are given, so that the key of the successor is
+    ``(edges, node1, node2)`` without them, and ends in ``keep, rescale``
+    without ``sum_out``.
     """
     if edges is not None:
         edges = tuple(edges)
-    if (keep is None) and (rescale is False):
+    if (keep is None) and (rescale is False) and (sum_out is None):
         return contract_edges_op(edges, node1, node2)
     
-    if keep is None:
-        keep = ()
-    elif isinstance(keep, str):
-        keep = (keep,)
-    elif isinstance(keep, (list, tuple)):
-        keep = tuple(keep)
-    else:
-        raise TypeError('`keep` should be str or sequence of str type')
-    if any([not isinstance(name, str) for name in keep]):
-        raise TypeError('`keep` should be str or sequence of str type')
+    keep = _names_arg('keep', keep)
+    sum_out = _names_arg('sum_out', sum_out)
     if not isinstance(rescale, bool):
         raise TypeError('`rescale` should be bool type')
     
+    if sum_out:
+        return contract_edges_op(edges, node1, node2, keep, rescale, sum_out)
     if keep or rescale:
         return contract_edges_op(edges, node1, node2, keep, rescale)
     return contract_edges_op(edges, node1, node2)
@@ -3809,10 +3836,13 @@ def contract_edges(edges: Optional[List[Edge]],
                    node1: AbstractNode,
                    node2: AbstractNode,
                    keep: Optional[Union[Text, Sequence[Text]]] = None,
-                   rescale: bool = False) -> Union[Node, Tuple[Node, Node]]:
+                   rescale: bool = False,
+                   sum_out: Optional[Union[Text, Sequence[Text]]] = None
+                   ) -> Union[Node, Tuple[Node, Node]]:
     """
-    Contracts all selected edges between two nodes, keeping once the axes
-    they share (batch axes and ``keep``).
+    Contracts all selected edges between two nodes, and the dangling axes of
+    both in ``sum_out``, keeping once the axes they share (batch axes and
+    ``keep``).
     
     Nodes ``resultant`` from this operation are called ``"contract_edges"``.
     The node that keeps information about the :class:`Successor` is ``node1``.
@@ -3841,6 +3871,10 @@ def contract_edges(edges: Optional[List[Edge]],
         node with the batch axes of the result. The scale is not
         differentiated (detached), so ``log|result| + log_scale`` and its
         gradients are exact. A result equal to 0 keeps scale 1.
+    sum_out : str or list[str], optional
+        Names of axes that both nodes have as dangling axes, and that are
+        contracted as if they were connected: the resultant node does not
+        have them. They cannot be batch axes, nor be also in ``keep``.
 
     Returns
     -------
@@ -3871,7 +3905,7 @@ def contract_edges(edges: Optional[List[Edge]],
     >>> result2.shape
     torch.Size([])
     """
-    return _contract_edges_call(edges, node1, node2, keep, rescale)
+    return _contract_edges_call(edges, node1, node2, keep, rescale, sum_out)
 
 
 def contract(edge: Edge) -> Node:
@@ -4093,7 +4127,9 @@ def get_shared_edges(node1: AbstractNode,
 def contract_between(node1: AbstractNode,
                      node2: AbstractNode,
                      keep: Optional[Union[Text, Sequence[Text]]] = None,
-                     rescale: bool = False) -> Union[Node, Tuple[Node, Node]]:
+                     rescale: bool = False,
+                     sum_out: Optional[Union[Text, Sequence[Text]]] = None
+                     ) -> Union[Node, Tuple[Node, Node]]:
     """
     Contracts all edges shared between two nodes. Batch contraction is
     automatically performed when both nodes have batch edges with the same
@@ -4102,7 +4138,9 @@ def contract_between(node1: AbstractNode,
     Other dangling axes that both nodes have can be kept once with ``keep``:
     the contraction is element-wise along them, as along batch axes. Nodes
     that only share batch or kept axes are contracted as an outer product in
-    the rest of axes. With ``rescale = True``, the result is divided by its
+    the rest of axes. Or they can be summed with ``sum_out``: an index shared
+    by several nodes (a hyperedge) is kept from step to step, and summed in
+    the step that contracts the last node that has it. With ``rescale = True``, the result is divided by its
     largest absolute value per sample, whose logarithm is also returned.
     Nodes that share nothing raise an error, unless ``rescale = True``: a
     rescaled contraction is a step of a contraction path, where an outer
@@ -4133,6 +4171,10 @@ def contract_between(node1: AbstractNode,
         node with the batch axes of the result. The scale is not
         differentiated (detached), so ``log|result| + log_scale`` and its
         gradients are exact. A result equal to 0 keeps scale 1.
+    sum_out : str or list[str], optional
+        Names of axes that both nodes have as dangling axes, and that are
+        contracted as if they were connected: the resultant node does not
+        have them. They cannot be batch axes, nor be also in ``keep``.
 
     Returns
     -------
@@ -4173,8 +4215,25 @@ def contract_between(node1: AbstractNode,
     >>> value = torch.einsum('bxr,brx->bx', ket.tensor, bra.tensor)
     >>> torch.allclose(result.tensor * log_scale.tensor.exp()[:, None], value)
     True
+    
+    A CP decomposition: the axis ``"c"`` of the three factors is kept in the
+    first step, and summed in the last one:
+    
+    >>> net = tk.TensorNetwork()
+    >>> nodeA = tk.randn(shape=(2, 6), axes_names=('i', 'c'), network=net)
+    >>> nodeB = tk.randn(shape=(3, 6), axes_names=('j', 'c'), network=net)
+    >>> nodeC = tk.randn(shape=(4, 6), axes_names=('k', 'c'), network=net)
+    >>> result = tk.contract_between(nodeA, nodeB, keep='c')
+    >>> result = tk.contract_between(result, nodeC, sum_out='c')
+    >>> result.axes_names
+    ['i', 'j', 'k']
+    
+    >>> value = torch.einsum('ic,jc,kc->ijk',
+    ...                      nodeA.tensor, nodeB.tensor, nodeC.tensor)
+    >>> torch.allclose(result.tensor, value, atol=1e-5)
+    True
     """
-    return _contract_edges_call(None, node1, node2, keep, rescale)
+    return _contract_edges_call(None, node1, node2, keep, rescale, sum_out)
 
 
 contract_between_node = copy_func(contract_between)
@@ -4187,7 +4246,9 @@ contract_between_node.__doc__ = \
     Other dangling axes that both nodes have can be kept once with ``keep``:
     the contraction is element-wise along them, as along batch axes. Nodes
     that only share batch or kept axes are contracted as an outer product in
-    the rest of axes. With ``rescale = True``, the result is divided by its
+    the rest of axes. Or they can be summed with ``sum_out``: an index shared
+    by several nodes (a hyperedge) is kept from step to step, and summed in
+    the step that contracts the last node that has it. With ``rescale = True``, the result is divided by its
     largest absolute value per sample, whose logarithm is also returned.
     Nodes that share nothing raise an error, unless ``rescale = True``: a
     rescaled contraction is a step of a contraction path, where an outer
@@ -4213,6 +4274,10 @@ contract_between_node.__doc__ = \
         node with the batch axes of the result. The scale is not
         differentiated (detached), so ``log|result| + log_scale`` and its
         gradients are exact. A result equal to 0 keeps scale 1.
+    sum_out : str or list[str], optional
+        Names of axes that both nodes have as dangling axes, and that are
+        contracted as if they were connected: the resultant node does not
+        have them. They cannot be batch axes, nor be also in ``keep``.
 
     Returns
     -------
@@ -4256,6 +4321,23 @@ contract_between_node.__doc__ = \
     
     >>> value = torch.einsum('bxr,brx->bx', ket.tensor, bra.tensor)
     >>> torch.allclose(result.tensor * log_scale.tensor.exp()[:, None], value)
+    True
+    
+    A CP decomposition: the axis ``"c"`` of the three factors is kept in the
+    first step, and summed in the last one:
+    
+    >>> net = tk.TensorNetwork()
+    >>> nodeA = tk.randn(shape=(2, 6), axes_names=('i', 'c'), network=net)
+    >>> nodeB = tk.randn(shape=(3, 6), axes_names=('j', 'c'), network=net)
+    >>> nodeC = tk.randn(shape=(4, 6), axes_names=('k', 'c'), network=net)
+    >>> result = nodeA.contract_between(nodeB, keep='c')
+    >>> result = result.contract_between(nodeC, sum_out='c')
+    >>> result.axes_names
+    ['i', 'j', 'k']
+    
+    >>> value = torch.einsum('ic,jc,kc->ijk',
+    ...                      nodeA.tensor, nodeB.tensor, nodeC.tensor)
+    >>> torch.allclose(result.tensor, value, atol=1e-5)
     True
     """
 

@@ -404,3 +404,16 @@ are in `docs/programs.md`.
   tie, the Q of a Gaussian QR with R's diagonal signs; `None` is torch's
   default generator.
 - `pyproject.toml` registers the `slow` marker (one test of the module).
+
+## Since: issue #13, `sum_out` (2026-12-23)
+
+- `contract_between` and `contract_edges` take `sum_out`, last argument:
+  dangling axes that both nodes have, contracted as if they were connected (in
+  the contracted dimension of the `bmm`). `keep` carries an index shared by
+  several nodes (a hyperedge, as in a CP decomposition) and `sum_out` sums it
+  at the last node that has it. Design and measurements are in
+  `docs/custom_operations.md` (§2.9, §3, §4.6).
+- The successor's key is `(edges, node1, node2, keep, rescale, sum_out)` with
+  it, and as before without it.
+- As with `keep`, sizes are checked when the contraction is recorded, not in
+  replays.
