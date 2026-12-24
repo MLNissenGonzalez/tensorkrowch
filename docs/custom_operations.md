@@ -254,16 +254,21 @@ another shape in a later call, the nodes take that shape.
 - Planner code runs once per structure. Results that depend on tensor values
   belong in the kernel.
 
-### 2.9 Kept legs and rescaling
+### 2.9 Kept legs, summed legs and rescaling
 
 `contract_between` (and `@`, `contract_edges`) sums connected edges and keeps
-batch axes with the same name in both nodes. Two arguments extend it:
+batch axes with the same name in both nodes. Three arguments extend it:
 
 - **`keep`**: names of other dangling axes that both nodes have, kept once in
   the result. The contraction is element-wise along them: a hyperedge between
   both nodes and the result, as the batch is. A typical case is the ket and
   the bra of a two-layer contraction, when only the diagonal of an open
   variable is wanted.
+- **`sum_out`**: names of dangling axes that both nodes have, contracted as if
+  they were connected, so the result does not have them. It closes a hyperedge
+  that `keep` carried from step to step, at the last node that has it. A name
+  in both `keep` and `sum_out`, or a batch axis in `sum_out`, raises a
+  `ValueError`.
 - **`rescale=True`**: the result is divided by its largest |entry| for each
   sample (each index of its batch axes), and the log of that scale is returned
   as a second node, with the batch axes of the result. The scale is detached
@@ -278,6 +283,16 @@ ket['right'] ^ bra['left']
 
 result = tk.contract_between(ket, bra, keep='x')       # axes: batch, x
 result, log_scale = ket.contract_between(bra, keep='x', rescale=True)
+```
+
+A CP decomposition, $\sum_c \prod_a W^{(a)}_{i_a c}$, has one index shared by
+every factor. Each step keeps it, and the last one sums it:
+
+```python
+result = factors[0]                                    # axes: i0, c
+for factor in factors[1:-1]:
+    result = result.contract_between(factor, keep='c')
+result = result.contract_between(factors[-1], sum_out='c')     # no c
 ```
 
 Nodes that share only batch or kept axes contract as an outer product in the
@@ -494,6 +509,29 @@ axes specification, detaching) become one call with two arguments of a
 function users already know. The issue also names `log_abs_phase`, whose code
 is not in the issue, so it was not measured.
 
+### Summed legs (issue #13)
+
+`keep` carries an index shared by several nodes from step to step, but could
+not sum it at the last node that has it, and `^` cannot either: the edges of a
+resultant node belong to its leaf nodes. Two ways were compared for that step,
+`(i, c), (j, c) -> (i, j)` (CPU, one thread, replayed, medians of 200):
+
+| sizes i, j, c | `sum_out` | `keep`, then a `tk.operation` that sums |
+|---|---|---|
+| 64, 64, 64 | 15 µs, 0.02 MiB | 185 µs, 1.02 MiB |
+| 256, 256, 32 | 46 µs, 0.25 MiB | 1989 µs, 8.25 MiB |
+
+- **`sum_out`** (chosen) adds the axis to the contracted dimension of the
+  `bmm`, next to the connected edges.
+- **A separate sum** forms the element-wise product first, larger by the size
+  of the index, and leaves one more resultant node.
+- A **mapping of names to actions** in place of the two arguments would make
+  the overlap of `keep` and `sum_out` impossible, but it changes `keep`, and
+  the issue asks for the two names.
+
+`sum_out` is the last argument, after `rescale`, so positional calls keep
+their meaning.
+
 ## 4. Implementation
 
 ### 4.1 Where the code lives
@@ -609,27 +647,31 @@ does not match. Batch edges admit any size.
 
 ### 4.6 `contract_edges` on the core: kept legs and rescaling
 
-- `_contract_edges_plan(edges, node1, node2, keep=(), rescale=False)` does
-  what `_contract_edges_first` did once: it validates, classifies each axis as
-  contracted, kept or free, and computes the permutations and the
-  `shape_limits` of the `bmm`. Kept axes are the batch axes with the same name
+- `_contract_edges_plan(edges, node1, node2, keep=(), rescale=False,
+  sum_out=())` does what `_contract_edges_first` did once: it validates,
+  classifies each axis as contracted, kept or free, and computes the
+  permutations and the `shape_limits` of the `bmm`. Kept axes are the batch axes with the same name
   in both nodes plus `keep`. They form the `bmm` batch dimension, as batch
-  axes did, and come first in the result. The trace (`node1 is node2`) is a
+  axes did, and come first in the result. Axes in `sum_out` join the connected
+  edges in the contracted dimension. The trace (`node1 is node2`) is a
   sequence of `diagonal` and `sum`, as before.
 - With `rescale`, the kernel divides by the detached max-|entry| over the
   non-batch axes of the result, and returns the log-scale. The axes are
   `(out_axes, batch axes of out_axes)`, so the log-scale is a `StackNode` for
   stacks and has no axes without batch.
-- `_contract_edges_call` turns `edges` and `keep` into tuples, and passes
-  `keep` and `rescale` only when given. So the successor key without them is
-  `(edges, node1, node2)`, as tests and the `Successor` docstring rely on.
+- `_contract_edges_call` turns `edges`, `keep` and `sum_out` into tuples, and
+  passes `keep` and `rescale` only when given. So the successor key without
+  them is `(edges, node1, node2)`, as tests and the `Successor` docstring rely
+  on. `sum_out` ends the key only when it names an axis.
 - `operands(*args)` gives the core the nodes of the arguments without
   searching them (`isinstance` against the abstract `AbstractNode` costs
   about 0.5 µs per argument). Per call of `a @ b` on small tensors, which
   measures only lookup and replay: 12.1 µs hand-written, 13.0 µs with
   the core (15 µs before `operands`). The difference is the kernel closure.
 - Tests: `tests/test_operations.py::TestContractKeepRescale` (the issue's
-  operation as reference, the three cases, gradients, trace, errors).
+  operation as reference, the three cases, gradients, trace, errors), and
+  `TestContractSumOut` (a hyperedge of five nodes in three orders, recorded on
+  inputs of size 1, keys, errors).
 
 ### 4.7 Known issues and possible next steps
 
